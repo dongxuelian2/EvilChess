@@ -105,14 +105,171 @@ const char *eval_backend() {
     return "scalar";
 #endif
 }
-int evaluate(const Position &pos) {
+namespace {
+uint64_t pawn_attacks(Color side, uint64_t pawns) {
+    return side == Color::WHITE ? ((pawns & ~FileA) << 7) | ((pawns & ~FileH) << 9)
+                                : ((pawns & ~FileA) >> 9) | ((pawns & ~FileH) >> 7);
+}
+int king_distance(Square from, Square to) {
+    return std::max(std::abs(int(from.file()) - int(to.file())), std::abs(int(from.rank()) - int(to.rank())));
+}
+struct PawnEntry {
+    std::array<uint64_t, 2> pawns{}, advanced{};
+    std::array<Terms, 2> terms{};
+    int score{};
+};
+const PawnEntry &pawn_features(const Position &pos) {
+    static thread_local std::array<PawnEntry, 4096> cache{};
+    std::array<uint64_t, 2> pair{pos.pieces(PieceType::PAWN, Color::WHITE).getBits(),
+                                 pos.pieces(PieceType::PAWN, Color::BLACK).getBits()};
+    uint64_t hash = (pair[0] ^ std::rotl(pair[1], 23)) * 0x9e3779b97f4a7c15ULL;
+    auto &entry = cache[hash >> 52];
+    if (entry.pawns == pair)
+        return entry;
+    entry = {};
+    entry.pawns = pair;
+    entry.score = pawn_score(pair[0], pair[1]);
+    for (Color side : {Color::WHITE, Color::BLACK}) {
+        uint64_t pawns = pair[side], enemies = pair[~side], remaining = pawns;
+        auto &term = entry.terms[side];
+        while (remaining) {
+            int index = std::countr_zero(remaining);
+            remaining &= remaining - 1;
+            auto file = FileA << (index % 8);
+            auto neighbors = ((file & ~FileA) >> 1) | ((file & ~FileH) << 1);
+            if (!(neighbors & pawns)) {
+                term.middle -= 12;
+                term.ending -= 9;
+            }
+            int rank = side == Color::WHITE ? index / 8 : 7 - index / 8;
+            uint64_t ahead =
+                side == Color::WHITE ? (~0ULL << ((index / 8 + 1) * 8)) : ((1ULL << ((index / 8) * 8)) - 1);
+            if (file & ahead & pawns) {
+                term.middle -= 12;
+                term.ending -= 20;
+            } else if (rank >= 3 && !((file | neighbors) & ahead & enemies))
+                entry.advanced[side] |= 1ULL << index;
+        }
+    }
+    return entry;
+}
+Terms activity(const Position &pos, Color side, const PawnEntry &structure, bool experimental) {
+    Terms result = structure.terms[side];
+    auto pawns = pos.pieces(PieceType::PAWN, side).getBits();
+    auto enemies = pos.pieces(PieceType::PAWN, ~side).getBits();
+    auto enemy_attacks = pawn_attacks(~side, enemies);
+    auto safe = ~(enemy_attacks | pos.us(side).getBits());
+    Square king = pos.kingSq(side), target = pos.kingSq(~side);
+    auto zone = attacks::king(target).getBits();
+    auto occupied = pos.occ();
+    int attackers = 0, pressure = 0;
+    constexpr std::array weights{0, 5, 4, 3, 1};
+    constexpr std::array typical{0, 4, 6, 7, 12};
+    for (PieceType type : {PieceType::KNIGHT, PieceType::BISHOP, PieceType::ROOK, PieceType::QUEEN}) {
+        auto pieces = pos.pieces(type, side);
+        while (pieces) {
+            Square square(pieces.pop());
+            auto reach = (type == PieceType::KNIGHT   ? attacks::knight(square)
+                          : type == PieceType::BISHOP ? attacks::bishop(square, occupied)
+                          : type == PieceType::ROOK   ? attacks::rook(square, occupied)
+                                                      : attacks::queen(square, occupied))
+                             .getBits();
+            int mobility = std::popcount(reach & safe) - typical[type];
+            result.middle += weights[type] * mobility;
+            result.ending += (type == PieceType::ROOK ? 4 : weights[type]) * mobility;
+            if (reach & zone) {
+                ++attackers;
+                pressure += std::popcount(reach & zone) * (type == PieceType::QUEEN  ? 4
+                                                           : type == PieceType::ROOK ? 3
+                                                                                     : 2);
+            }
+            if (type == PieceType::ROOK) {
+                auto file = FileA << square.file();
+                result.middle += (file & pawns) ? 0 : (file & enemies) ? 15 : 29;
+            }
+            if (experimental && (type == PieceType::KNIGHT || type == PieceType::BISHOP)) {
+                auto bit = 1ULL << square.index();
+                int rank = side == Color::WHITE ? int(square.rank()) : 7 - square.rank();
+                if (rank >= 3 && rank <= 5 && (pawn_attacks(side, pawns) & bit) && !(enemy_attacks & bit)) {
+                    auto span = (side == Color::WHITE ? ~0ULL << (8 * (square.rank() + 1))
+                                                      : (1ULL << (8 * square.rank())) - 1);
+                    auto file = FileA << square.file();
+                    auto adjacent = ((file & ~FileA) >> 1) | ((file & ~FileH) << 1);
+                    if (!(enemies & span & adjacent))
+                        result.middle += type == PieceType::KNIGHT ? 24 : 12;
+                }
+            }
+        }
+    }
+    if (attackers >= 2)
+        result.middle += std::min(155, pressure * (attackers + 1));
+    auto front = side == Color::WHITE ? pawns >> 8 : pawns << 8;
+    result.middle += 12 * std::popcount((attacks::king(king).getBits() | (1ULL << king.index())) & front &
+                                        (side == Color::WHITE ? 0xffffULL : 0xffff000000000000ULL));
+    auto friendly_attacks = pawn_attacks(side, pawns);
+    result.middle += 20 * std::popcount(friendly_attacks & pos.us(~side).getBits() & ~enemies);
+    auto passed = structure.advanced[side];
+    while (passed) {
+        Square square(std::countr_zero(passed));
+        passed &= passed - 1;
+        int rank = side == Color::WHITE ? int(square.rank()) : 7 - square.rank();
+        Square push(square.index() + (side == Color::WHITE ? 8 : -8));
+        result.ending += (rank - 2) * (rank - 2) * 4 +
+                         (rank - 2) * (king_distance(target, push) - king_distance(king, push)) * 3;
+        if (pos.at(push) != Piece::NONE)
+            result.ending -= 5 * (rank - 2);
+    }
+    return result;
+}
+int endgame_adjustment(const Position &pos, int score) {
+    Color ahead = score >= 0 ? Color::WHITE : Color::BLACK;
+    Color behind = ~ahead;
+    if (pos.us(behind).count() == 1 &&
+        (pos.pieces(PieceType::ROOK, ahead) || pos.pieces(PieceType::QUEEN, ahead) ||
+         (pos.pieces(PieceType::BISHOP, ahead) && pos.pieces(PieceType::KNIGHT, ahead)) ||
+         pos.pieces(PieceType::BISHOP, ahead).count() >= 2)) {
+        auto king = pos.kingSq(behind);
+        int edge = std::max(std::abs(2 * king.file() - 7), std::abs(2 * king.rank() - 7));
+        int bonus = 9 * edge + 12 * (7 - king_distance(king, pos.kingSq(ahead)));
+        if (pos.occ().count() == 4 && pos.pieces(PieceType::KNIGHT, ahead) &&
+            pos.pieces(PieceType::BISHOP, ahead)) {
+            auto bishop = pos.pieces(PieceType::BISHOP, ahead);
+            bool light_pair = (bishop.getBits() & 0x55aa55aa55aa55aaULL) != 0;
+            int corner = light_pair ? 7 : 0;
+            bonus += 28 * (7 - std::min(king_distance(king, Square(corner)),
+                                        king_distance(king, Square(63 - corner))));
+        }
+        return score + (ahead == Color::WHITE ? bonus : -bonus);
+    }
+    if (pos.pieces(PieceType::BISHOP, Color::WHITE).count() == 1 &&
+        pos.pieces(PieceType::BISHOP, Color::BLACK).count() == 1 &&
+        pos.pieces(PieceType::BISHOP).count() + pos.pieces(PieceType::PAWN).count() + 2 ==
+            pos.occ().count() &&
+        std::popcount(pos.pieces(PieceType::BISHOP).getBits() & 0x55aa55aa55aa55aaULL) == 1)
+        return score * 3 / 4;
+    return score;
+}
+}
+int evaluate(const Position &pos, bool positional, bool experimental) {
     auto [middle, ending, phase] = pos.totals();
     phase = std::min(24, phase);
+    int structure_score;
+    if (positional) {
+        auto &structure = pawn_features(pos);
+        auto white = activity(pos, Color::WHITE, structure, experimental),
+             black = activity(pos, Color::BLACK, structure, experimental);
+        middle += white.middle - black.middle;
+        ending += white.ending - black.ending;
+        structure_score = structure.score;
+    } else
+        structure_score = pawn_score(pos.pieces(PieceType::PAWN, Color::WHITE).getBits(),
+                                     pos.pieces(PieceType::PAWN, Color::BLACK).getBits());
     int score = (middle * phase + ending * (24 - phase)) / 24;
-    score += pawn_score(pos.pieces(PieceType::PAWN, Color::WHITE).getBits(),
-                        pos.pieces(PieceType::PAWN, Color::BLACK).getBits());
+    score += structure_score;
     score += 28 * ((pos.pieces(PieceType::BISHOP, Color::WHITE).count() >= 2) -
                    (pos.pieces(PieceType::BISHOP, Color::BLACK).count() >= 2));
+    if (positional && experimental && phase <= 6)
+        score = endgame_adjustment(pos, score);
     return (pos.sideToMove() == Color::WHITE ? score : -score) + 8;
 }
 }

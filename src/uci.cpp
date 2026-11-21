@@ -1,4 +1,7 @@
 #include "search.hpp"
+#ifdef EVILCHESS_SYZYGY
+#include "tablebase.hpp"
+#endif
 #include <charconv>
 #include <iostream>
 #include <sstream>
@@ -23,6 +26,8 @@ std::string info(const Result &result) {
     auto ms = result.elapsed.count();
     out << " nodes " << result.nodes << " time " << ms << " nps "
         << result.nodes * 1000 / std::max<int64_t>(1, ms);
+    if (result.tb_hits)
+        out << " tbhits " << result.tb_hits;
     if (!result.pv.empty())
         out << " pv";
     for (Move move : result.pv)
@@ -60,6 +65,7 @@ bool position(std::istringstream &input, Position &current) {
 class Session {
     Position board;
     Limits options;
+    SearchMemory memory;
     std::atomic_bool stop{false};
     std::jthread task;
     void finish() {
@@ -110,12 +116,17 @@ class Session {
                 int usable = std::max(1, remaining - std::min(50, remaining / 10));
                 limits.time = std::chrono::milliseconds(
                     std::clamp<int64_t>(usable / moves_left + int64_t(increment) * 3 / 4, 1, usable));
+                if (limits.refined) {
+                    limits.soft_time = limits.time;
+                    limits.time = std::min(std::chrono::milliseconds(usable), 3 * limits.soft_time);
+                }
             }
         }
         stop.store(false);
         task = std::jthread([this, root = board, limits, infinite] {
             try {
-                auto result = search(root, limits, stop, [](const Result &update) { send(info(update)); });
+                auto result =
+                    search(root, limits, stop, [](const Result &update) { send(info(update)); }, &memory);
                 if (infinite)
                     stop.wait(false);
                 send("bestmove " +
@@ -137,8 +148,19 @@ class Session {
             std::string command;
             input >> command;
             if (command == "uci") {
-                send("id name EvilChess 0.1\nid author EvilChess contributors\noption name Threads type spin "
-                     "default 1 min 1 max 64\noption name Hash type spin default 16 min 1 max 512\nuciok");
+                send("id name EvilChess 0.2\nid author EvilChess contributors\n"
+#ifdef EVILCHESS_SYZYGY
+                     "option name SyzygyPath type string default <empty>\n"
+#endif
+                     "option name Threads type spin "
+                     "default 1 min 1 max 64\noption name Hash type spin default 16 min 1 max 512\n"
+                     "option name SEE type check default true\noption name NullMove type check default true\n"
+                     "option name LMR type check default true\noption name RefinedSearch type check default "
+                     "true\n"
+                     "option name PositionalEval type check default true\noption name TacticalProbes type "
+                     "check default false\n"
+                     "option name WarmOrdering type check default false\noption name ExperimentalExtras "
+                     "type check default false\nuciok");
             } else if (command == "isready")
                 send("readyok");
             else if (command == "quit")
@@ -151,6 +173,7 @@ class Session {
             } else if (command == "ucinewgame") {
                 finish();
                 board = Position();
+                memory = {};
             } else if (command == "position") {
                 finish();
                 if (!position(input, board))
@@ -158,16 +181,47 @@ class Session {
             } else if (command == "setoption") {
                 finish();
                 std::string label, name, field, arg;
+                memory = {};
                 int value;
-                if (input >> label >> name >> field >> arg && label == "name" && field == "value" &&
-                    integer(arg, value)) {
-                    if (name == "Threads")
+                if (input >> label >> name >> field && label == "name" && field == "value") {
+#ifdef EVILCHESS_SYZYGY
+                    if (name == "SyzygyPath") {
+                        std::getline(input >> std::ws, arg);
+                        int largest = tablebase::configure(arg == "<empty>" ? "" : arg);
+                        options.tablebases = largest > 0;
+                        send("info string Syzygy max pieces " + std::to_string(largest));
+                        continue;
+                    }
+#endif
+                    if (!(input >> arg))
+                        continue;
+                    if (arg == "true" || arg == "false") {
+                        if (name == "SEE")
+                            options.see = arg == "true";
+                        if (name == "NullMove")
+                            options.null_move = arg == "true";
+                        if (name == "LMR")
+                            options.lmr = arg == "true";
+                        if (name == "RefinedSearch")
+                            options.refined = arg == "true";
+                        if (name == "PositionalEval")
+                            options.positional = arg == "true";
+                        if (name == "WarmOrdering")
+                            options.warm_ordering = arg == "true";
+                        if (name == "TacticalProbes")
+                            options.tactical_probes = arg == "true";
+                        if (name == "ExperimentalExtras")
+                            options.experimental = arg == "true";
+                    } else if (!integer(arg, value))
+                        continue;
+                    else if (name == "Threads")
                         options.threads = std::clamp(value, 1, 64);
-                    if (name == "Hash")
+                    else if (name == "Hash")
                         options.hash_mb = std::clamp(value, 1, 512);
                 }
             } else if (command == "eval")
-                send("info string static cp " + std::to_string(evaluate(board)) + " backend " +
+                send("info string static cp " +
+                     std::to_string(evaluate(board, options.positional, options.experimental)) + " backend " +
                      eval_backend());
         }
     }

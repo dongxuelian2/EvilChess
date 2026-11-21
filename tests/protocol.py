@@ -31,9 +31,18 @@ def main():
 
         try:
             send('uci')
-            assert any('name Threads' in line for line in until('uciok'))
+            options = '\n'.join(until('uciok'))
+            for name in ('Threads', 'PositionalEval', 'RefinedSearch', 'ExperimentalExtras'):
+                assert 'name ' + name in options
             send('setoption name Threads value 4')
             send('ucinewgame')
+            send('position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1')
+            evaluations = []
+            for setting in ['true', 'false', 'true']:
+                send('setoption name PositionalEval value ' + setting)
+                send('eval')
+                evaluations.append(until('info string static cp')[-1])
+            assert evaluations[0] == evaluations[2] != evaluations[1]
             send('position startpos moves f2f3 e7e5 g2g4')
             for invalid in ['startpos moves e2e5', 'fen 8/8/8/8/8/8/8/8 w - - 0 1']:
                 send('position ' + invalid)

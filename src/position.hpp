@@ -22,7 +22,7 @@ class Position final : public chess::Board {
 };
 std::optional<chess::Move> legal_move(const Position &pos, std::string_view text);
 uint64_t perft(Position &pos, int depth);
-int evaluate(const Position &pos);
+int evaluate(const Position &pos, bool positional = true, bool experimental = false);
 int pawn_score_scalar(uint64_t white, uint64_t black);
 int pawn_score(uint64_t white, uint64_t black);
 const char *eval_backend();
