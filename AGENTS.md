@@ -6,12 +6,12 @@ EvilChess explores a deliberately contrary, experimental chess-engine architectu
 
 ## Current phase
 
-The project is in concept and literature exploration. Keep the repository limited to `README.md`, `AGENTS.md`, and the single image asset embedded by the README. Do not create engine code, scaffolding, workflows, benchmarks, directories of proposals, or placeholder infrastructure before implementation is explicitly requested.
+Maintain a playable classical C++20 baseline. Keep the rules layer, hand evaluation, search and protocol separable. Compare proposed research features against this baseline before enabling them by default.
 
-## Implementation principles (for the later engineering phase)
+## Implementation principles
 
 - Do not create a training pipeline, train a chess model, or introduce learning dependencies as a default solution. Existing pretrained components may be considered only when an experiment justifies them.
-- Do not preselect a mathematical formalism, evaluation function, search method, implementation language, or hardware target. Investigate available research first.
+- Do not preselect a novel mathematical formalism or special hardware requirement. Preserve the portable scalar build.
 - Prioritize computational performance and experimentally relevant playing strength. Hardware is unrestricted: CPU, GPU, SIMD, parallelism, assembly, and specialized accelerators are available choices.
 - Favor end-to-end measurements over isolated throughput claims. Measure costs of memory access, synchronization, evaluation, search, and data movement.
 - Keep mathematics and implementation separate. The engineering repository should ultimately contain the program and files directly necessary to build, test, and run it; proofs and literature reviews remain in the mathematical repository.
