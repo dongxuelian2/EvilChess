@@ -3,6 +3,7 @@ import argparse
 import collections
 import concurrent.futures
 import datetime
+import math
 from pathlib import Path
 import time
 
@@ -84,8 +85,13 @@ def main():
     parser.add_argument('--cpus', type=int, nargs='+', help='One simultaneous pair per listed Linux CPU')
     args = parser.parse_args()
     cpus = args.cpus or [None]
-    if args.seconds <= 0 or args.increment < 0 or len(set(cpus)) != len(cpus):
-        parser.error('require positive clock, nonnegative increment and distinct CPUs')
+    if (not math.isfinite(args.seconds) or args.seconds <= 0 or
+            not math.isfinite(args.increment) or args.increment < 0):
+        parser.error('require finite positive clock and finite nonnegative increment')
+    if len(set(cpus)) != len(cpus) or any(cpu is not None and cpu < 0 for cpu in cpus):
+        parser.error('require distinct nonnegative CPU indices')
+    if args.elo is not None and args.elo <= 0:
+        parser.error('require positive Elo when supplied')
     totals = collections.Counter()
 
     def lane(lane_id):
